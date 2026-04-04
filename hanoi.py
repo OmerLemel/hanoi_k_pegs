@@ -1,11 +1,13 @@
 import tkinter as tk
 from tkinter import ttk
 import networkx as nx
+
 import matplotlib
 matplotlib.use("TkAgg")
-
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+import math
 import numpy as np
 
 
@@ -16,7 +18,6 @@ class HanoiGUI:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.n = n
         self.k = k
-        
 
         self.moves = []
         self.states = []
@@ -26,6 +27,20 @@ class HanoiGUI:
         self.current_frame = 0
         self.playing = False
         self.speed = 500  # milliseconds
+
+        # ----- recursion visualization storage -----
+        self.recursion_nodes = []
+        self.recursion_graph = None
+        self.recursion_labels = None
+        self.recursion_pos = None
+        self.recursion_ax = None
+        self.recursion_fig = None
+        # -------------------------------------------
+
+        self.recursion_traversal = []   # list of node IDs in traversal order (call stack style)
+        self.traversal_index = 0        # current index in traversal during animation
+        self.animating_tree = False     # flag for tree animation playing
+        self.tree_animation_after_id = None  # to store after() id for cancellation
 
         self.disk_colors = {}
         self.init_colors()
@@ -135,13 +150,22 @@ class HanoiGUI:
         self.memo_sequences[key] = moves
         return moves
 
-    def _hanoi_3_internal(self, n, source, auxiliary, target, moves):
+    def _hanoi_3_internal(self, n, source, auxiliary, target, moves, node_stack=None):
+
+        if node_stack is None:
+            node_stack = []
+
         if n == 1:
             moves.append((source, target))
+            self.recursion_nodes.append(node_stack[-1] if node_stack else None)
             return
-        self._hanoi_3_internal(n-1, source, target, auxiliary, moves)
+
+        self._hanoi_3_internal(n-1, source, target, auxiliary, moves, node_stack)
+
         moves.append((source, target))
-        self._hanoi_3_internal(n-1, auxiliary, source, target, moves)
+        self.recursion_nodes.append(node_stack[-1] if node_stack else None)
+
+        self._hanoi_3_internal(n-1, auxiliary, source, target, moves, node_stack)
     
     def generate_solution(self):
 
@@ -208,6 +232,8 @@ class HanoiGUI:
         ttk.Button(controls, text="Step +", command=self.step_forward).grid(row=0, column=2)
         ttk.Button(controls, text="Step -", command=self.step_backward).grid(row=0, column=3)
         ttk.Button(controls, text="Show Recursion Tree", command=self.draw_hanoi_tree).grid(row=0, column=6)
+        ttk.Button(controls, text="Animate Recursion Tree", command=self.start_tree_animation).grid(row=0, column=7)
+        ttk.Button(controls, text="Stop Tree Animation", command=self.stop_tree_animation).grid(row=0, column=8)
 
         ttk.Label(controls, text="Speed (ms)").grid(row=0, column=4)
         self.speed_slider = ttk.Scale(
@@ -300,18 +326,35 @@ class HanoiGUI:
 
         if self.current_frame < len(self.states) - 1:
             self.current_frame += 1
+
+            # Draw the tower state
             self.draw_state(self.states[self.current_frame])
-            self.after_id = self.root.after(self.speed, self.animate)  # store ID
+
+            # Highlight recursion node responsible for this move
+            if self.current_frame > 0 and self.current_frame-1 < len(self.recursion_nodes):
+                node = self.recursion_nodes[self.current_frame-1]
+                self.highlight_recursion_node(node)
+
+            # Schedule next frame
+            self.after_id = self.root.after(self.speed, self.animate)
 
     def step_forward(self):
         if self.current_frame < len(self.states) - 1:
             self.current_frame += 1
             self.draw_state(self.states[self.current_frame])
 
+            if self.current_frame > 0 and self.current_frame-1 < len(self.recursion_nodes):
+                node = self.recursion_nodes[self.current_frame-1]
+                self.highlight_recursion_node(node)
+
     def step_backward(self):
         if self.current_frame > 0:
             self.current_frame -= 1
             self.draw_state(self.states[self.current_frame])
+
+            if self.current_frame > 0 and self.current_frame-1 < len(self.recursion_nodes):
+                node = self.recursion_nodes[self.current_frame-1]
+                self.highlight_recursion_node(node)
 
     def update_speed(self, val):
         self.speed = int(float(val))
@@ -331,6 +374,8 @@ class HanoiGUI:
             self.current_frame = 0
 
             self.init_colors()
+
+            self.recursion_nodes = []
 
             self.generate_solution()
             self.simulate_states()
@@ -395,36 +440,115 @@ class HanoiGUI:
 
     # --- Recursion Tree Builder ---
     # Compute the recursion tree without touching the animation or GUI
-    def build_hanoi_tree(self, n=None, k=None, source=0, target=None, parent=None, graph=None, label_dict=None):
-        if n is None: n = self.n
-        if k is None: k = self.k
-        if target is None: target = k-1
-        if graph is None: graph = nx.DiGraph()
-        if label_dict is None: label_dict = {}
+    def build_hanoi_tree(
+        self,
+        n=None,
+        k=None,
+        source=0,
+        target=None,
+        parent=None,
+        graph=None,
+        labels=None,
+        edge_colors=None,
+        node_id=0):
 
-        node_id = f"{source}->{target} | n={n}, k={k}"
-        graph.add_node(node_id)
-        label_dict[node_id] = f"{n},{k}"
+        if n is None:
+            n = self.n
+        if k is None:
+            k = self.k
+        if target is None:
+            target = k - 1
 
-        if parent:
-            graph.add_edge(parent, node_id)
+        if graph is None:
+            graph = nx.DiGraph()
+        if labels is None:
+            labels = {}
+        if edge_colors is None:
+            edge_colors = {}
+
+        my_id = f"node_{node_id}"
+
+        t = self.memo_split.get((n, k), None)
+
+        if t:
+            label = f"H(n={n},k={k})\n{source}→{target}\nt={t}"
+        else:
+            label = f"H(n={n},k={k})\n{source}→{target}"
+
+        graph.add_node(my_id)
+        labels[my_id] = label
+
+        if parent is not None:
+            graph.add_edge(parent, my_id)
 
         if n <= 1:
-            return graph, label_dict
+            return graph, labels, edge_colors, node_id + 1
+
+        # -------------------------
+        # Classical 3-peg recursion
+        # -------------------------
+        if k == 3:
+
+            aux = [p for p in range(3) if p not in (source, target)][0]
+
+            # LEFT recursion
+            graph, labels, edge_colors, next_id = self.build_hanoi_tree(
+                n - 1, 3, source, aux, my_id,
+                graph, labels, edge_colors, node_id + 1
+            )
+            child = f"node_{node_id+1}"
+            edge_colors[(my_id, child)] = "blue"
+
+            # MIDDLE move
+            move_id = f"node_{next_id}"
+            graph.add_node(move_id)
+            labels[move_id] = f"move disk {n}\n{source}→{target}"
+            graph.add_edge(my_id, move_id)
+            edge_colors[(my_id, move_id)] = "red"
+
+            next_id += 1
+
+            # RIGHT recursion
+            graph, labels, edge_colors, next_id = self.build_hanoi_tree(
+                n - 1, 3, aux, target, my_id,
+                graph, labels, edge_colors, next_id
+            )
+            child = f"node_{next_id-1}"
+            edge_colors[(my_id, child)] = "green"
+
+            return graph, labels, edge_colors, next_id
+
+        # -------------------------
+        # Frame–Stewart recursion
+        # -------------------------
 
         t = self.memo_split.get((n, k), 1)
+
         aux_pegs = [p for p in range(k) if p not in (source, target)]
-        temp = aux_pegs[0] if aux_pegs else target
+        temp = aux_pegs[0]
 
-        # Only compute recursion tree, no animation or figure code here
-        if t > 0:
-            self.build_hanoi_tree(t, k, source, temp, parent=node_id, graph=graph, label_dict=label_dict)
-        if n - t > 0:
-            self.build_hanoi_tree(n - t, k - 1, source, target, parent=node_id, graph=graph, label_dict=label_dict)
-        if t > 0:
-            self.build_hanoi_tree(t, k, temp, target, parent=node_id, graph=graph, label_dict=label_dict)
+        # LEFT
+        graph, labels, edge_colors, next_id = self.build_hanoi_tree(
+            t, k, source, temp, my_id,
+            graph, labels, edge_colors, node_id + 1
+        )
+        edge_colors[(my_id, f"node_{node_id+1}")] = "blue"
 
-        return graph, label_dict
+        # MIDDLE
+        graph, labels, edge_colors, next_id = self.build_hanoi_tree(
+            n - t, k - 1, source, target, my_id,
+            graph, labels, edge_colors, next_id
+        )
+        edge_colors[(my_id, f"node_{next_id-1}")] = "red"
+
+        # RIGHT
+        graph, labels, edge_colors, next_id = self.build_hanoi_tree(
+            t, k, temp, target, my_id,
+            graph, labels, edge_colors, next_id
+        )
+        edge_colors[(my_id, f"node_{next_id-1}")] = "green"
+
+        return graph, labels, edge_colors, next_id
 
     # --- Draw the recursion tree ---
     def hierarchy_pos(self,G, root=None, width=1., vert_gap=0.2, vert_loc=0, xcenter=0.5, pos=None, parent=None):
@@ -452,37 +576,184 @@ class HanoiGUI:
         return pos
     
     def draw_hanoi_tree(self):
-        # Compute memoization
+
         self.compute_memo_split()
-        # Compute recursion tree
-        G, labels = self.build_hanoi_tree()
 
-        # Use hierarchical layout
+        G, labels, edge_colors_dict, _ = self.build_hanoi_tree()
+
         root = list(G.nodes)[0]
-        pos = self.hierarchy_pos(G, root=root, vert_gap=0.25)
 
-        # Close all previous figures to prevent old tower figures from popping
+        # ----- dynamic spacing based on problem size -----
+        depth = self.n
+        branch_factor = min(self.k, 3)
+
+        width = max(10, 2 ** (depth / 1.8))
+        vert_gap = max(0.5, 1.6 / (depth + 1))
+
+        fig_width = min(40, width * 2)
+        fig_height = max(12, depth * 2.5)
+
+        # -----------------------------------------------
+
+        pos = self.hierarchy_pos(
+            G,
+            root=root,
+            width=width,
+            vert_gap=vert_gap
+        )
+
         plt.close('all')
 
-        # Only plot the recursion tree
-        fig, ax = plt.subplots(figsize=(12, 8))
+        fig, ax = plt.subplots(figsize=(fig_width, fig_height))
+
+        # Store recursion tree for highlighting
+        self.recursion_graph = G
+        self.recursion_labels = labels
+        self.recursion_pos = pos
+        self.recursion_ax = ax
+        self.recursion_fig = fig
+
+        edge_colors = [
+            edge_colors_dict.get(edge, "black")
+            for edge in G.edges()
+        ]
+
         nx.draw(
-            G, pos, ax=ax,
-            with_labels=True,
+            G,
+            pos,
+            ax=ax,
             labels=labels,
-            node_size=1200,
-            node_color="skyblue",
-            font_size=10,
-            font_weight='bold',
-            arrows=False
+            with_labels=True,
+            node_size=2200,
+            node_color="lightblue",
+            font_size=9,
+            font_weight="bold",
+            arrows=False,
+            edge_color=edge_colors
         )
-        ax.set_title(f"Frame–Stewart Recursion Tree for n={self.n}, k={self.k}", fontsize=14)
-        ax.axis('off')
+
+        ax.set_title(
+            f"Frame–Stewart Recursion Tree\nn={self.n}, k={self.k}",
+            fontsize=16
+        )
+
+        ax.axis("off")
+
         plt.show()
 
+        self.recursion_traversal = []
+        self.traversal_index = 0
+        self.animating_tree = False
+        if self.tree_animation_after_id is not None:
+            self.root.after_cancel(self.tree_animation_after_id)
+            self.tree_animation_after_id = None
 
 
+    def highlight_recursion_node(self, node_id):
 
+        if self.recursion_graph is None:
+            return
+
+        self.recursion_ax.clear()
+
+        node_colors = []
+
+        for node in self.recursion_graph.nodes():
+            if node == node_id:
+                node_colors.append("orange")
+            else:
+                node_colors.append("lightblue")
+
+        nx.draw(
+            self.recursion_graph,
+            self.recursion_pos,
+            ax=self.recursion_ax,
+            labels=self.recursion_labels,
+            with_labels=True,
+            node_color=node_colors,
+            node_size=2200,
+            font_size=9,
+            arrows=False
+        )
+
+        self.recursion_ax.set_title(
+            f"Frame–Stewart Recursion Tree\nn={self.n}, k={self.k}"
+        )
+
+        self.recursion_ax.axis("off")
+
+        self.recursion_fig.canvas.draw_idle()
+
+        
+
+    def build_recursion_traversal(self):
+        """
+        Build a list of node ids to simulate recursion call stack traversal.
+        We add nodes in this order:
+        - enter recursion node
+        - if move node, add it
+        - traverse children in order
+        - return from recursion node (optional: could add again or just highlight)
+        """
+
+        traversal = []
+
+        def dfs(node):
+            traversal.append(node)  # Enter node (call)
+
+            children = list(self.recursion_graph.successors(node))
+
+            # If this node has no children, just return after highlighting it
+            if not children:
+                return
+
+            # In your tree, the middle child often represents the "move" step
+            # We will highlight the move node after left recursion before right recursion
+
+            # For 3 children (left, middle move, right)
+            if len(children) == 3:
+                left, middle_move, right = children
+
+                dfs(left)
+                traversal.append(middle_move)  # Highlight the move node
+                dfs(right)
+
+            else:
+                # For other cases, just DFS all children in order
+                for c in children:
+                    dfs(c)
+
+        root = list(self.recursion_graph.nodes)[0]
+        dfs(root)
+        return traversal
+    
+
+    def start_tree_animation(self):
+        if self.recursion_graph is None:
+            return
+
+        self.recursion_traversal = self.build_recursion_traversal()
+        self.traversal_index = 0
+        self.animating_tree = True
+        self.animate_tree_step()
+
+    def animate_tree_step(self):
+        if not self.animating_tree or self.traversal_index >= len(self.recursion_traversal):
+            self.animating_tree = False
+            return
+
+        node = self.recursion_traversal[self.traversal_index]
+        self.highlight_recursion_node(node)
+
+        self.traversal_index += 1
+
+        self.tree_animation_after_id = self.root.after(self.speed, self.animate_tree_step)
+
+    def stop_tree_animation(self):
+        self.animating_tree = False
+        if self.tree_animation_after_id is not None:
+            self.root.after_cancel(self.tree_animation_after_id)
+            self.tree_animation_after_id = None
 # ----------------------------
 # Run App
 # ----------------------------
